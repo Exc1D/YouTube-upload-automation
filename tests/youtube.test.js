@@ -42,3 +42,9 @@ test('buildResource trims whitespace from each tag', () => {
   const resource = buildResource(row, '2026-03-20T10:00:00.000Z');
   assert.deepEqual(resource.snippet.tags, ['tag1', 'tag2', 'tag3']);
 });
+
+test('buildResource returns empty tags array when Tags is empty string', () => {
+  const row = { Title: '', Description: '', Tags: '' };
+  const resource = buildResource(row, '2026-03-20T10:00:00.000Z');
+  assert.deepEqual(resource.snippet.tags, []);
+});

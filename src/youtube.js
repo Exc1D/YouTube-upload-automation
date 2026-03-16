@@ -1,4 +1,4 @@
-import { createReadStream, statSync } from 'node:fs';
+import { createReadStream, statSync, existsSync } from 'node:fs';
 import { parse } from 'date-fns';
 import { fromZonedTime } from 'date-fns-tz';
 import { google } from 'googleapis';
@@ -18,7 +18,7 @@ export function buildResource(row, utcIsoString) {
     snippet: {
       title: row.Title,
       description: row.Description,
-      tags: row.Tags.split(',').map((t) => t.trim()),
+      tags: row.Tags ? row.Tags.split(',').map((t) => t.trim()).filter(Boolean) : [],
       categoryId: '22',
     },
     status: {
@@ -29,6 +29,9 @@ export function buildResource(row, utcIsoString) {
 }
 
 export async function uploadVideo(oauth2Client, row, videoPath) {
+  if (!existsSync(videoPath)) {
+    throw new Error(`Video file not found: ${videoPath}`);
+  }
   const youtube = google.youtube({ version: 'v3', auth: oauth2Client });
   const utcIsoString = convertToUTC(row.PublishDateTime);
   const resource = buildResource(row, utcIsoString);
