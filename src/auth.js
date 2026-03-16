@@ -77,8 +77,12 @@ export async function getAuthenticatedClient() {
     const tokens = JSON.parse(readFileSync(TOKENS_PATH, 'utf-8'));
     oauth2Client.setCredentials(tokens);
     oauth2Client.on('tokens', async (newTokens) => {
-      const stored = existsSync(TOKENS_PATH) ? JSON.parse(readFileSync(TOKENS_PATH, 'utf-8')) : {};
-      await writeFile(TOKENS_PATH, JSON.stringify({ ...stored, ...newTokens }, null, 2));
+      try {
+        const stored = existsSync(TOKENS_PATH) ? JSON.parse(readFileSync(TOKENS_PATH, 'utf-8')) : {};
+        await writeFile(TOKENS_PATH, JSON.stringify({ ...stored, ...newTokens }, null, 2));
+      } catch (err) {
+        console.error('Failed to save tokens:', err);
+      }
     });
   }
 
