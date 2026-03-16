@@ -1,5 +1,6 @@
 import { google } from 'googleapis';
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -18,18 +19,34 @@ function createOAuth2Client() {
 
 function waitForAuthCode() {
   return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      server.close();
+      reject(new Error('OAuth timeout: no redirect received within 5 minutes'));
+    }, 5 * 60 * 1000);
+
     const server = createServer((req, res) => {
       const url = new URL(req.url, 'http://localhost:8080');
+
+      const error = url.searchParams.get('error');
+      if (error) {
+        res.on('finish', () => server.close());
+        res.end(`<h1>Authorization failed: ${error}</h1>`);
+        clearTimeout(timeout);
+        reject(new Error(`OAuth error: ${error}`));
+        return;
+      }
+
       const code = url.searchParams.get('code');
+      res.on('finish', () => server.close());
       res.end('<h1>Authorization successful! You can close this tab.</h1>');
-      server.close();
+      clearTimeout(timeout);
       if (code) resolve(code);
       else reject(new Error('No auth code in redirect URL'));
     });
     server.listen(8080, () => {
       console.log('Waiting for OAuth redirect on http://localhost:8080 ...\n');
     });
-    server.on('error', reject);
+    server.on('error', (err) => { clearTimeout(timeout); reject(err); });
   });
 }
 
@@ -44,11 +61,14 @@ async function runFirstTimeAuth(oauth2Client) {
   const code = await waitForAuthCode();
   const { tokens } = await oauth2Client.getToken(code);
   oauth2Client.setCredentials(tokens);
-  writeFileSync(TOKENS_PATH, JSON.stringify(tokens, null, 2));
+  await writeFile(TOKENS_PATH, JSON.stringify(tokens, null, 2));
   console.log('Tokens saved to tokens.json\n');
 }
 
 export async function getAuthenticatedClient() {
+  const missing = ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'GOOGLE_REDIRECT_URI'].filter(k => !process.env[k]);
+  if (missing.length) throw new Error(`Missing required env vars: ${missing.join(', ')}. Copy .env.example to .env and fill in your credentials.`);
+
   const oauth2Client = createOAuth2Client();
 
   if (!existsSync(TOKENS_PATH)) {
@@ -56,10 +76,9 @@ export async function getAuthenticatedClient() {
   } else {
     const tokens = JSON.parse(readFileSync(TOKENS_PATH, 'utf-8'));
     oauth2Client.setCredentials(tokens);
-    oauth2Client.on('tokens', (newTokens) => {
-      if (newTokens.refresh_token) {
-        writeFileSync(TOKENS_PATH, JSON.stringify(newTokens, null, 2));
-      }
+    oauth2Client.on('tokens', async (newTokens) => {
+      const stored = existsSync(TOKENS_PATH) ? JSON.parse(readFileSync(TOKENS_PATH, 'utf-8')) : {};
+      await writeFile(TOKENS_PATH, JSON.stringify({ ...stored, ...newTokens }, null, 2));
     });
   }
 
