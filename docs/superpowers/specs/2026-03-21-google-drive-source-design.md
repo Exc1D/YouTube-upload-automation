@@ -81,15 +81,14 @@ Channel IDs are short string identifiers defined in config (e.g., `CH_01` throug
 The idempotency check parses `UploadedTo` as follows:
 1. For each target channel, check if the bare channel ID appears anywhere in `UploadedTo`
 2. If bare `CH_XX` is found → **skip** (already succeeded)
-3. If bare `CH_XX` is **not** found but `CH_XX:reason` is found → **re-attempt** (transient failure, retry)
-4. After retry, on success: bare `CH_XX` is added; on permanent failure: `CH_XX:quota_exceeded` or similar remains without a bare entry → treated as permanent in future runs only if paired with a bare success elsewhere (or implementation may re-attempt on every run — acceptable trade-off)
+3. If bare `CH_XX` is **not** found but `CH_XX:reason` is found → **re-attempt** on next run
+
+All `CH_XX:reason` entries are re-attempted on future runs regardless of reason string. A permanent failure like `quota_exceeded` will retry on every run — acceptable trade-off for simplicity. An operator can manually intervene by correcting the underlying issue or archiving the row.
 
 Example: `UploadedTo = "CH_01,CH_03:network_error,CH_05:quota_exceeded"`
 - `CH_01` → skip (succeeded)
-- `CH_03` → re-attempt (network error — transient)
-- `CH_05` → re-attempt on next run (quota_exceeded — transient by default, admin can manually resolve)
-
-> **Note**: The retry-vs-permanent distinction is based on the error `reason` string (e.g., `quota_exceeded` = likely permanent, `network_error` = transient). Implementations may use the HTTP status code for a more precise classification.
+- `CH_03` → re-attempt on next run (network error)
+- `CH_05` → re-attempt on next run (quota exceeded — will keep retrying)
 
 ---
 
@@ -191,8 +190,8 @@ This list is used to:
 | Video file not found in Drive (`404`) | `Status = "Failed"`, log, continue to next row |
 | Drive API transient error (`403` rate limit, `500`, `503`) | Retry up to 3 times with exponential backoff |
 | Drive API permanent error (`403` access denied to file) | `Status = "Failed"`, log, continue to next row |
-| YouTube upload fails (retriable — `500`, `503`, `403` quota) | Retry up to 3 times with exponential backoff |
-| YouTube upload fails (permanent — `400` bad request, `401` auth) | Append `"CH_XX:error_reason"` to `UploadedTo`, continue |
+| YouTube upload fails (retriable — `500`, `503`, `403` quota exceeded) | Retry up to 3 times with exponential backoff |
+| YouTube upload fails (permanent — `400` bad request, `401` auth, `403` access denied) | Append `"CH_XX:error_reason"` to `UploadedTo`, continue |
 | Channel ID not in CHANNELS config | Log warning, skip row, set `Status = "Failed"` |
 | Sheet write fails | Retry 3x with 1s backoff; log and continue if persistent |
 | `PublishDateTime` invalid | Log error, mark `Status = "Failed"` |
@@ -201,8 +200,9 @@ This list is used to:
 
 `Status = "Partial"` is set when at least one channel succeeded and at least one channel failed. On subsequent scheduler runs:
 - Channels with bare IDs in `UploadedTo` are skipped
-- Channels with only `CH_XX:reason` are re-attempted (transient errors retried)
-- If all channels reach a terminal state (bare success or permanent failure), the row's `Status` is updated to `"Uploaded"` (all bare IDs) or remains `"Partial"` if some permanent failures remain
+- Channels with `CH_XX:reason` entries are re-attempted
+- `Status` transitions to `"Uploaded"` only when `UploadedTo` contains bare IDs for **all** requested channels (no `CH_XX:reason` entries remain for the channels in that row's `Channel` field)
+- If some `CH_XX:reason` entries persist after all requested channels have been evaluated, `Status` remains `"Partial"`
 
 `Status = "Pending"` rows are always processed. `Status = "Uploaded"` and `Status = "Failed"` rows are skipped. |
 
