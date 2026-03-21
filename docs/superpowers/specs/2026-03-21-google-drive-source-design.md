@@ -8,6 +8,8 @@ Replace the local filesystem (`videos/` folder) and CSV scheduler (`content_cale
 **Sheet**: `1_v8apPQdmhS3BY8HOy402FWHQtwQSFYQm9r5jyABFnE`
 **Channels**: 13 YouTube channels owned by a single shared Google account
 
+> **Note on multi-channel uploads**: YouTube's `videos.insert` API has no `channelId` parameter — it always uploads to the channel associated with the OAuth token. Since all 13 channels share one Google account, each channel still requires its **own OAuth token file** (one per channel, e.g. `tokens/CH_01.json` through `tokens/CH_13.json`). The first run will require 13 one-time OAuth authorization flows to be completed. After that, the orchestrator loads the appropriate token per channel during fan-out.
+
 ---
 
 ## Architecture
@@ -16,17 +18,19 @@ Replace the local filesystem (`videos/` folder) and CSV scheduler (`content_cale
 Google Sheet (source of truth)
     │
     ├── Read pending rows via Sheets API
-    ├── Channel = "ALL" → fan out to all 13 channels
-    ├── Channel = "Ch1,Ch3" → fan out to subset
+    ├── Channel = "ALL" → expand to all 13 channels
+    ├── Channel = "CH_01,CH_03" → fan out to subset
     │
 Google Drive (video source)
     │
     ├── Stream video file by File ID
     │
+tokens/CH_01.json ... tokens/CH_13.json (one per channel)
+    │
 YouTube API (upload target)
     │
-    ├── Upload per channel (independent job)
-    └── Update UploadedTo column via Sheets API
+    ├── Per channel: load channel's OAuth token → uploadVideo()
+    └── Update Status + UploadedTo via Sheets API
 ```
 
 ### Components
@@ -34,7 +38,7 @@ YouTube API (upload target)
 | File | Responsibility |
 |------|----------------|
 | `src/auth.js` | OAuth2 client; add Drive + Sheets scopes |
-| `src/drive.js` (new) | List files in Drive folder; stream video file by ID |
+| `src/drive.js` (new) | Stream video file from Drive by File ID |
 | `src/sheets.js` (new) | Read sheet rows; update `Status` and `UploadedTo` cells |
 | `src/youtube.js` | No changes — already per-channel upload via `oauth2Client` |
 | `src/index.js` | Orchestrator: read Sheet → fan out per-channel jobs → update Sheet |
@@ -47,14 +51,14 @@ YouTube API (upload target)
 
 | Column | Google Sheets API Column Letter | Description |
 |--------|------------------------------- |-------------|
-| `Filename` | A | Google Drive **file ID** (e.g., `1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs`) |
-| `Channel` | B | `"ALL"` or comma-separated channel IDs (e.g., `"Ch1,Ch3,Ch7"`) |
+| `FileId` | A | Google Drive **file ID** (e.g., `1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs`) — used to stream the video from Drive |
+| `Channel` | B | `"ALL"` or comma-separated channel IDs (e.g., `"CH_01,CH_03,CH_07"`) |
 | `Title` | C | YouTube video title |
 | `Description` | D | YouTube video description |
 | `Tags` | E | Comma-separated tags |
 | `PublishDateTime` | F | Schedule time in Manila timezone (`yyyy-MM-dd HH:mm`) |
 | `Status` | G | `Pending`, `Uploaded`, `Partial`, `Failed` |
-| `UploadedTo` | H | Comma-separated channel IDs that have successfully received this video (e.g., `"Ch1,Ch3"`) |
+| `UploadedTo` | H | Accumulated upload results — see parsing convention below |
 
 ### Status Values
 
@@ -66,6 +70,23 @@ YouTube API (upload target)
 ### Channel IDs
 
 Channel IDs are short string identifiers defined in config (e.g., `CH_01` through `CH_13`). These must match exactly between the Sheet and the configuration.
+
+### UploadedTo Parsing Convention
+
+`UploadedTo` entries use one of two formats:
+
+- **Success**: bare channel ID, e.g. `CH_01`, `CH_03`
+- **Permanent failure**: `CH_XX:reason`, e.g. `CH_05:quota_exceeded`, `CH_07:file_not_found`
+
+The idempotency check parses `UploadedTo` as follows:
+1. Strip any `:reason` suffix to extract the channel ID
+2. If the bare channel ID already appears in `UploadedTo` → skip that channel (already succeeded or permanently failed)
+3. If only `CH_XX:reason` appears (no bare `CH_XX`) → **re-attempt** that channel (transient error, not permanent)
+
+Example: `UploadedTo = "CH_01,CH_03:network_error,CH_05:quota_exceeded"`
+- `CH_01` → skip (succeeded)
+- `CH_03` → re-attempt (transient error)
+- `CH_05` → skip permanently (quota exceeded, won't succeed on retry)
 
 ---
 
@@ -80,15 +101,15 @@ Channel IDs are short string identifiers defined in config (e.g., `CH_01` throug
    a. Parse Channel field:
       - "ALL" → expand to full channel list [CH_01, CH_02, ..., CH_13]
       - "CH_01,CH_03" → parse as comma-separated list
-   b. Determine which channels still need upload (not in UploadedTo)
+   b. Determine which channels still need upload: for each target channel, strip any `:reason` suffix and check if bare ID is in `UploadedTo`. If bare ID is absent → needs upload.
    c. If no channels remain → skip row (already done)
    d. Validate: get video file metadata from Drive (file must exist)
       - If file not found → set Status = "Failed", write Sheet, continue
    e. For each target channel (in parallel or sequential):
-      - Authenticate with that channel's credentials
+      - Load OAuth client with that channel's token file (`tokens/CH_XX.json`)
       - Upload to YouTube (same uploadVideo function)
-      - On success: append channel ID to UploadedTo
-      - On failure: append "CH_XX:error_reason" to UploadedTo
+      - On success: append bare channel ID (e.g., `CH_01`) to UploadedTo
+      - On failure: append `CH_XX:reason` (e.g., `CH_01:quota_exceeded`) to UploadedTo
    f. After all channels processed:
       - If UploadedTo contains no errors → Status = "Uploaded"
       - If UploadedTo contains some errors → Status = "Partial"
@@ -116,11 +137,13 @@ Re-running the scheduler will:
 
 ```javascript
 const SCOPES = [
-  'https://www.googleapis.com/auth/youtube',         // existing — YouTube upload
-  'https://www.googleapis.com/auth/drive.readonly',  // new — read video files from Drive
-  'https://www.googleapis.com/auth/spreadsheets',    // new — read/write scheduler sheet
+  'https://www.googleapis.com/auth/youtube',         // YouTube upload
+  'https://www.googleapis.com/auth/drive.readonly',  // read video files from Drive
+  'https://www.googleapis.com/auth/spreadsheets',    // read/write scheduler sheet
 ];
 ```
+
+> **Drive scope note**: `drive.readonly` grants access to all Drive files accessible by the account. Since the shared Google account will only have access to the designated `DRIVE_FOLDER_ID`, this is scoped in practice by account permissions — not by the OAuth scope itself.
 
 ---
 
@@ -154,7 +177,7 @@ const CHANNELS = [
 This list is used to:
 1. Expand `"ALL"` to the full channel list
 2. Validate channel IDs in the Sheet
-3. Map channel IDs to OAuth credentials (though with a shared account, same tokens apply)
+3. Map channel IDs to their OAuth token file path (`tokens/CH_XX.json`)
 
 ---
 
@@ -163,11 +186,15 @@ This list is used to:
 | Error | Action |
 |-------|--------|
 | Video file not found in Drive | `Status = "Failed"`, log, continue to next row |
+| Drive API error (transient) | Retry up to 3 times with exponential backoff |
+| Drive API error (permanent) | `Status = "Failed"`, log, continue to next row |
 | YouTube upload fails (retriable) | Retry up to 3 times with exponential backoff |
 | YouTube upload fails (permanent) | Append `"CH_XX:error_reason"` to `UploadedTo`, continue |
+| Channel ID not in CHANNELS config | Log warning, skip row, set `Status = "Failed"` |
 | Sheet write fails | Retry 3x with 1s backoff; log and continue if persistent |
-| Invalid `Channel` value | Log warning, skip row, set `Status = "Failed"` |
-| `PublishDateTime` invalid | Same as current behavior — log error, mark `Failed` |
+| `PublishDateTime` invalid | Log error, mark `Status = "Failed"` |
+
+> **Sheet write atomicity**: `Status` and `UploadedTo` are updated together in one batch call. If the batch write fails mid-write (e.g., partial `UploadedTo` written), the row will be picked up on the next run and re-processed for the missing channels.
 
 ---
 
@@ -176,10 +203,8 @@ This list is used to:
 ### `src/drive.js` (new)
 
 ```javascript
-// List all video files in the shared Drive folder
-export async function listVideosInFolder(drive, folderId) { ... }
-
 // Stream a video file from Drive by file ID
+// Returns a Readable stream suitable for piping to YouTube's media body
 export function streamVideoFile(drive, fileId) { ... }
 ```
 
@@ -198,26 +223,28 @@ export async function updateRowStatus(sheets, spreadsheetId, rowIndex, status, u
 
 ### `src/auth.js` (modify)
 
-- Add `DRIVE_READONLY_SCOPE` and `SHEETS_SCOPE` to `SCOPES` array
-- No other changes needed
+- Add `drive.readonly` and `spreadsheets` scopes to `SCOPES`
+- Add `getAuthenticatedClient(channelId)` — loads the OAuth client with credentials from `tokens/CH_XX.json` (one token file per channel)
+- First-time auth for a new channel: runs the OAuth flow once, saves to the channel's token file
 
 ### `src/index.js` (modify)
 
 - Replace CSV `readCSV` / `writeCSV` with Sheet equivalents
-- Replace local `path.join(VIDEOS_DIR, row.Filename)` with Drive stream
-- Add channel fan-out and `UploadedTo` accumulation logic
+- Replace local `path.join(VIDEOS_DIR, row.Filename)` with `streamVideoFile(drive, row.FileId)`
+- Add channel fan-out and `UploadedTo` accumulation logic (using the parsing convention above)
 - Add `DRIVE_FOLDER_ID` and `SHEET_ID` env var validation
+- Add per-channel token loading via `getAuthenticatedClient(channelId)`
 
 ### `src/youtube.js` (no changes)
 
-`uploadVideo(oauth2Client, row, videoPath)` already accepts an `oauth2Client` — the channel is determined by which client is passed in. With a shared account and OAuth tokens, the same client works for all channels.
+`uploadVideo(oauth2Client, row, videoStream)` already accepts an `oauth2Client` and a video stream. The orchestrator passes the Drive file stream instead of a local file stream. Channel targeting is handled by the OAuth client passed in.
 
 ---
 
 ## Testing Strategy
 
-- `tests/drive.test.js` — mock Drive API; verify file listing and streaming
-- `tests/sheets.test.js` — mock Sheets API; verify row read and cell update
+- `tests/drive.test.js` — mock Drive API; verify streaming by File ID
+- `tests/sheets.test.js` — mock Sheets API; verify row read, `UploadedTo` parsing, and cell update
 - `tests/index.test.js` — extend existing; test `"ALL"` fan-out, idempotency, partial success
 - Dry-run mode (`--dry-run`) preserved — logs what would happen without making API calls
 
@@ -227,6 +254,7 @@ export async function updateRowStatus(sheets, spreadsheetId, rowIndex, status, u
 
 - Moving videos out of Drive after upload
 - Deleting Drive files after successful upload
-- Re-udating video metadata after initial upload
+- Re-updating video metadata after initial upload
 - YouTube Studio integrations beyond upload
-- Per-channel OAuth token management (single shared account)
+- Auto-detection of new files added to Drive (sheet-driven only)
+- Setup of the 13 OAuth token files (done once during deployment via a setup script)
