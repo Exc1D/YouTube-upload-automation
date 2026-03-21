@@ -76,17 +76,20 @@ Channel IDs are short string identifiers defined in config (e.g., `CH_01` throug
 `UploadedTo` entries use one of two formats:
 
 - **Success**: bare channel ID, e.g. `CH_01`, `CH_03`
-- **Permanent failure**: `CH_XX:reason`, e.g. `CH_05:quota_exceeded`, `CH_07:file_not_found`
+- **Failure with reason**: `CH_XX:reason`, e.g. `CH_05:quota_exceeded`, `CH_07:file_not_found`
 
 The idempotency check parses `UploadedTo` as follows:
-1. Strip any `:reason` suffix to extract the channel ID
-2. If the bare channel ID already appears in `UploadedTo` → skip that channel (already succeeded or permanently failed)
-3. If only `CH_XX:reason` appears (no bare `CH_XX`) → **re-attempt** that channel (transient error, not permanent)
+1. For each target channel, check if the bare channel ID appears anywhere in `UploadedTo`
+2. If bare `CH_XX` is found → **skip** (already succeeded)
+3. If bare `CH_XX` is **not** found but `CH_XX:reason` is found → **re-attempt** (transient failure, retry)
+4. After retry, on success: bare `CH_XX` is added; on permanent failure: `CH_XX:quota_exceeded` or similar remains without a bare entry → treated as permanent in future runs only if paired with a bare success elsewhere (or implementation may re-attempt on every run — acceptable trade-off)
 
 Example: `UploadedTo = "CH_01,CH_03:network_error,CH_05:quota_exceeded"`
 - `CH_01` → skip (succeeded)
-- `CH_03` → re-attempt (transient error)
-- `CH_05` → skip permanently (quota exceeded, won't succeed on retry)
+- `CH_03` → re-attempt (network error — transient)
+- `CH_05` → re-attempt on next run (quota_exceeded — transient by default, admin can manually resolve)
+
+> **Note**: The retry-vs-permanent distinction is based on the error `reason` string (e.g., `quota_exceeded` = likely permanent, `network_error` = transient). Implementations may use the HTTP status code for a more precise classification.
 
 ---
 
@@ -185,14 +188,23 @@ This list is used to:
 
 | Error | Action |
 |-------|--------|
-| Video file not found in Drive | `Status = "Failed"`, log, continue to next row |
-| Drive API error (transient) | Retry up to 3 times with exponential backoff |
-| Drive API error (permanent) | `Status = "Failed"`, log, continue to next row |
-| YouTube upload fails (retriable) | Retry up to 3 times with exponential backoff |
-| YouTube upload fails (permanent) | Append `"CH_XX:error_reason"` to `UploadedTo`, continue |
+| Video file not found in Drive (`404`) | `Status = "Failed"`, log, continue to next row |
+| Drive API transient error (`403` rate limit, `500`, `503`) | Retry up to 3 times with exponential backoff |
+| Drive API permanent error (`403` access denied to file) | `Status = "Failed"`, log, continue to next row |
+| YouTube upload fails (retriable — `500`, `503`, `403` quota) | Retry up to 3 times with exponential backoff |
+| YouTube upload fails (permanent — `400` bad request, `401` auth) | Append `"CH_XX:error_reason"` to `UploadedTo`, continue |
 | Channel ID not in CHANNELS config | Log warning, skip row, set `Status = "Failed"` |
 | Sheet write fails | Retry 3x with 1s backoff; log and continue if persistent |
 | `PublishDateTime` invalid | Log error, mark `Status = "Failed"` |
+
+### Partial Status Lifecycle
+
+`Status = "Partial"` is set when at least one channel succeeded and at least one channel failed. On subsequent scheduler runs:
+- Channels with bare IDs in `UploadedTo` are skipped
+- Channels with only `CH_XX:reason` are re-attempted (transient errors retried)
+- If all channels reach a terminal state (bare success or permanent failure), the row's `Status` is updated to `"Uploaded"` (all bare IDs) or remains `"Partial"` if some permanent failures remain
+
+`Status = "Pending"` rows are always processed. `Status = "Uploaded"` and `Status = "Failed"` rows are skipped. |
 
 > **Sheet write atomicity**: `Status` and `UploadedTo` are updated together in one batch call. If the batch write fails mid-write (e.g., partial `UploadedTo` written), the row will be picked up on the next run and re-processed for the missing channels.
 
