@@ -1,13 +1,18 @@
 import { google } from 'googleapis';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import path from 'node:path';
+import path, { join } from 'node:path';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TOKENS_PATH = path.resolve(__dirname, '../tokens.json');
-const SCOPES = ['https://www.googleapis.com/auth/youtube'];
+export const TOKENS_DIR = join(__dirname, '../tokens');
+export const SCOPES = [
+  'https://www.googleapis.com/auth/youtube',
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/spreadsheets',
+];
 
 function createOAuth2Client() {
   return new google.auth.OAuth2(
@@ -63,6 +68,22 @@ async function runFirstTimeAuth(oauth2Client) {
   oauth2Client.setCredentials(tokens);
   await writeFile(TOKENS_PATH, JSON.stringify(tokens, null, 2));
   console.log('Tokens saved to tokens.json\n');
+}
+
+export function getClientForChannel(channelId) {
+  const tokenPath = join(TOKENS_DIR, `${channelId}.json`);
+  const oauth2Client = createOAuth2Client();
+  if (existsSync(tokenPath)) {
+    const tokens = JSON.parse(readFileSync(tokenPath, 'utf-8'));
+    oauth2Client.setCredentials(tokens);
+  }
+  return oauth2Client;
+}
+
+export async function saveTokens(channelId, tokens) {
+  if (!existsSync(TOKENS_DIR)) mkdirSync(TOKENS_DIR, { recursive: true });
+  const tokenPath = join(TOKENS_DIR, `${channelId}.json`);
+  await writeFile(tokenPath, JSON.stringify(tokens, null, 2));
 }
 
 export async function getAuthenticatedClient() {
