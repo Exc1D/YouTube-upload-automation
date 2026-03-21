@@ -307,6 +307,20 @@ test('readSheetRows returns empty array when sheet has only header', async () =>
   assert.deepEqual(result, []);
 });
 
+test('readSheetRows throws when Sheets API call fails', async () => {
+  const mockSheets = {
+    spreadsheets: {
+      values: {
+        get: async () => { throw new Error('Network error'); },
+      },
+    },
+  };
+  await assert.rejects(
+    () => readSheetRows(mockSheets, 'invalid-id'),
+    /network error/i
+  );
+});
+
 test('readSheetRows parses data rows with correct rowIndex', async () => {
   const mockSheets = {
     spreadsheets: {
