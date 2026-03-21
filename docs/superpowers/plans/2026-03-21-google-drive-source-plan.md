@@ -295,6 +295,41 @@ test('buildStatusUpdate returns correct Sheets batch values structure', () => {
   assert.equal(result.H, 'CH_01,CH_03:network_error');
 });
 
+test('readSheetRows returns empty array when sheet has only header', async () => {
+  const mockSheets = {
+    spreadsheets: {
+      values: {
+        get: async () => ({ data: { values: [['FileId', 'Channel']] } }),
+      },
+    },
+  };
+  const result = await readSheetRows(mockSheets, 'test-id');
+  assert.deepEqual(result, []);
+});
+
+test('readSheetRows parses data rows with correct rowIndex', async () => {
+  const mockSheets = {
+    spreadsheets: {
+      values: {
+        get: async () => ({
+          data: {
+            values: [
+              ['FileId', 'Channel', 'Title', 'Description', 'Tags', 'PublishDateTime', 'Status', 'UploadedTo'],
+              ['file123', 'ALL', 'My Video', 'Desc', 'tag1,tag2', '2026-03-20 18:00', 'Pending', ''],
+            ],
+          },
+        }),
+      },
+    },
+  };
+  const result = await readSheetRows(mockSheets, 'test-id');
+  assert.equal(result.length, 1);
+  assert.equal(result[0].rowIndex, 2);       // first data row = sheet row 2
+  assert.equal(result[0].fileId, 'file123');
+  assert.equal(result[0].channel, 'ALL');
+  assert.equal(result[0].status, 'Pending');
+});
+
 test('updateRowStatus retries 3 times on failure then throws', async () => {
   let attempts = 0;
   const mockSheets = {
@@ -424,12 +459,12 @@ export async function updateRowStatus(sheets, spreadsheetId, rowIndex, status, u
     },
   };
   for (let attempt = 1; attempt <= 3; attempt++) {
+    if (attempt > 1) await sleep(1000); // 1s linear backoff before each retry
     try {
       await sheets.spreadsheets.values.batchUpdate(payload);
       return;
     } catch (err) {
       if (attempt === 3) throw err;
-      await sleep(1000 * attempt); // 1s, 2s backoff
     }
   }
 }
